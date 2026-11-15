@@ -97,13 +97,51 @@ if [[ -f "${TOKENS_PATH}" ]]; then
   mv "${TOKENS_PATH}" "${TOKENS_PATH}.preauth-${TS}"
 fi
 
+tokens_ready() {
+  [[ -s "${TOKENS_PATH}" ]] && grep -q '"refresh_token"' "${TOKENS_PATH}"
+}
+
+# npx spawns node as a child, so signalling only $AUTH_PID would orphan the
+# server still holding the callback port.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do
+    kill_tree "${child}"
+  done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
 # Run the auth flow (opens a browser). gmail runs inside the local fork dir so
 # `npm run auth` resolves the fork's tsx + entrypoint; drive/calendar run in place.
+#
+# It runs in the background and we stop it ourselves once the token file lands,
+# because the drive MCP's `auth` command does not exit promptly on its own:
+# after saving tokens it awaits server.close() before process.exit(), and
+# close() waits for every open socket. Browsers open speculative preconnect
+# sockets to localhost:3000 that never send a request, and Node will not reap
+# those as idle — so the CLI sat there for minutes with the file already
+# written. The token file is the only output we need.
 if [[ -n "${AUTH_DIR}" ]]; then
-  ( cd "${AUTH_DIR}" && "${AUTH_CMD[@]}" )
+  ( cd "${AUTH_DIR}" && exec "${AUTH_CMD[@]}" ) &
 else
-  "${AUTH_CMD[@]}"
+  "${AUTH_CMD[@]}" &
 fi
+AUTH_PID=$!
+# Background jobs ignore SIGINT in a non-interactive shell, so without this a
+# Ctrl-C would kill the script and leave the auth server running.
+trap 'kill_tree "${AUTH_PID}"' EXIT
+
+while kill -0 "${AUTH_PID}" 2>/dev/null; do
+  if tokens_ready; then
+    # Give the callback handler a moment to send the browser its success page.
+    sleep 2
+    kill_tree "${AUTH_PID}"
+    break
+  fi
+  sleep 1
+done
+wait "${AUTH_PID}" 2>/dev/null || true
+trap - EXIT
 
 [[ -f "${TOKENS_PATH}" ]] || { echo "auth did not produce ${TOKENS_PATH}"; exit 1; }
 grep -q '"refresh_token"' "${TOKENS_PATH}" || {
