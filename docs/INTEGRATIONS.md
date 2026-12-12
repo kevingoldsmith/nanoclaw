@@ -136,38 +136,61 @@ GOOGLE_DRIVE_OAUTH_CREDENTIALS="$HOME/.gmail-mcp-accountN/.gmail-mcp/gcp-oauth.k
 **Type:** Stdio MCP (OAuth2 client credentials)
 **Configuration:** `.env` file → `CHECKIN_APP_TOKEN_ENDPOINT`, `CHECKIN_APP_AGENT_CLIENT_ID`, `CHECKIN_APP_SECRET`, `CHECKIN_APP_API`
 
-**API:** Kevin's own check-in app. The server POSTs to the Cognito token
-endpoint for a short-lived access token, then calls `GET /checkins/latest`.
-Tokens are cached in memory until 60s before expiry and are never written to
-disk.
+**API:** Kevin's own check-in app (his private Swarm replacement, ~20,700
+check-ins at ~6,500 places since 2010), plus lookups in the app's self-hosted
+copy of the Foursquare Open Source places data. The server POSTs to the Cognito
+token endpoint for a short-lived access token, caches it in memory until 5 min
+before expiry, and never writes it to disk. A 401 gets one retry with a fresh
+token.
 
-**Scope:** The agent credential holds `checkin-api/latest.read` and nothing
-else. It reaches `GET /checkins/latest` only — a **403 on any other route
-(including `POST /diagnostics`, which exposes full GPS) is the design working**,
-not a bug. Rotating or revoking this client in Cognito cuts the agent off
-without touching Kevin's own app login. The secret lives only in `.env` on the
-host; it is never committed to this repo or shared with the client app.
+**Scopes:** the token request names all three, so a missing grant fails at the
+token request (`invalid_scope`, reported as "app not deployed with the new
+scopes") rather than later as a 403:
+
+| Scope | Routes |
+|---|---|
+| `checkin-api/latest.read` | `GET /checkins/latest` |
+| `checkin-api/history.read` | `GET /agent/places`, `GET /agent/places/{id}`, `GET /agent/wishlist`, `GET /agent/fsq/search`, `GET /agent/fsq/nearby` |
+| `checkin-api/wishlist.add` | `POST /agent/wishlist` (create-only) |
+
+No scope reaches an owner route (timeline, export, editing check-ins or
+wishlist entries, `POST /diagnostics`): a 403 there is the design working.
+Kevin can revoke each scope independently in Cognito. The secret lives only in
+`.env` on the host.
 
 **Tools available:**
-- `get_last_checkin` - The most recent check-in (place, locality, coordinates, note, `created_at`)
+- `get_last_checkin` → `GET /checkins/latest`. Most recent check-in; not a live location.
+- `checkin_history_places` → `GET /agent/places`. Places from his history, aggregated per place, filtered by local-date window, area and/or name (at least one required).
+- `checkin_place_detail` → `GET /agent/places/{id}`. One place's lifetime visits, with up to 50 recent visits and his **private notes** (the only route that returns them).
+- `checkin_wishlist` → `GET /agent/wishlist`. Open and visited wishlist entries.
+- `checkin_wishlist_add` → `POST /agent/wishlist`. Adds an FSQ place; never edits, re-opens or removes. **Only registered outside scheduled tasks:** the agent-runner passes `CHECKIN_WISHLIST_ADD=1` to the server for conversations and `0` for scheduled-task containers (which never receive chat messages), so an add can only follow a request Kevin made in chat.
+- `fsq_search_places` → `GET /agent/fsq/search`. FSQ places by name within a few km of a point.
+- `fsq_nearby_places` → `GET /agent/fsq/nearby`. The FSQ places nearest a point.
 
-**Response shape:** `checkin_id`, `place_id`, `place_name`, `place_lat`,
-`place_lon`, `locality`, `country`, `note`, `created_at`. Nothing else — there
-is no check-in history endpoint, so there is no "recent check-ins" tool.
+**Interpretation lives in the server** (`src/format.ts`), so the model gets it
+on every call: `truncated=true` is flagged as incomplete; a place-detail 404 is
+reported as "never under this id" with the duplicate-id caveat, not as an
+error; the add's 201 / 200 `open`/`visited` / 200 `removed` / 422 outcomes each
+get their own message (`removed` = Kevin took it off on purpose, never re-suggest);
+422s carry the server's `detail` and "don't retry unchanged".
 
-**Empty state:** An empty table returns HTTP 404 `{"detail":"no check-ins yet"}`.
-The server treats this as an ordinary outcome and reports "No check-ins yet",
-not an error.
+**Semantics to remember:** all dates are Kevin's *local* date at the place;
+FSQ data covers only loaded regions (a few North American metros,
+Tokyo/Yokohama, Fukuoka), so empty FSQ results elsewhere are normal; Japanese
+names match best searched in Japanese with spaces between words.
 
-**Freshness:** `created_at` is the honest signal. A check-in is where Kevin last
-*chose* to check in, possibly days ago. The tool output instructs the agent to
-phrase answers with the timestamp.
+**Full API reference:** the check-in app's agent API document
+(`checkinapp-agent-api.md`).
+
+**Tests:** `npx vitest run --root container/mcp-servers/checkin` (from the repo root; uses the root vitest).
 
 **Container path:** `/app/mcp-servers/checkin/dist/index.js`
 
 **Usage examples:**
-- "Where did Kevin last check in?"
-- "Where is Kevin?" → answered as "last checked in at X on <time>"
+- "Where did Kevin last check in?" → "last checked in at X on <time>"
+- "When was I last at Ichiran Shibuya?"
+- "Profile the places I like on trips" / "Recommend ramen near Shibuya I haven't been to"
+- "Add the second one to my wishlist"
 
 ### Joplin Notes
 **Package:** `joplin-mcp-server@2.1.0`

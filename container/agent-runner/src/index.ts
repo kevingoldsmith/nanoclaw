@@ -666,6 +666,11 @@ async function runQuery(
               CHECKIN_APP_AGENT_CLIENT_ID: sdkEnv.CHECKIN_APP_AGENT_CLIENT_ID,
               CHECKIN_APP_SECRET: sdkEnv.CHECKIN_APP_SECRET,
               CHECKIN_APP_API: sdkEnv.CHECKIN_APP_API,
+              // The wishlist add must follow a request Kevin made in chat.
+              // Scheduled-task containers never receive chat messages
+              // (GroupQueue.sendMessage refuses task containers), so they
+              // never get the tool at all.
+              CHECKIN_WISHLIST_ADD: containerInput.isScheduledTask ? '0' : '1',
             },
           },
         } : {}),
